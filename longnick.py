@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ..bot_server import is_persona_owner
 from ..security import Rejected, clean_text, configured_secrets, safe_output
+from ..sqlite_ddl import exec_ddl_statements
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS longnick_state (
@@ -48,9 +49,8 @@ class Longnick:
                 self.initialized = True
 
     async def _initialize(self):
-        async with self.store.lock:
-            await self.store.db.executescript(SCHEMA)
         async with self.store.transaction():
+            await exec_ddl_statements(self.store.db, SCHEMA)
             await self.store.db.execute(
                 "INSERT OR IGNORE INTO longnick_state(scope) VALUES (?)", (self.scope,)
             )

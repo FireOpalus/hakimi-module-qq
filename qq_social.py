@@ -241,7 +241,7 @@ class QQSocialModule(BaseModule):
     async def on_switch(self, service):
         if not self.enabled:
             await service.store.cancel_platform_work(self.chat_platforms)
-            await service.proactive._expire_and_disable()
+            await service.proactive.expire_and_disable()
         service.proactive.wakeup.set()
 
     def actions(self) -> tuple[Action, ...]:
