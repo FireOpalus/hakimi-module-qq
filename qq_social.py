@@ -89,9 +89,6 @@ class QQSocialModule(BaseModule):
         hot_ring: HotRing | None = None,
         transport: Any = None,
         service: Any = None,
-        speak: Any = None,
-        digest: Any = None,
-        preflight: Any = None,
         proactive=None,
         connected: Callable[[], bool] | None = None,
     ) -> None:

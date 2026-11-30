@@ -40,46 +40,6 @@ def _normalize_target_scope(raw_scope: str, settings: Settings) -> str | None:
     return None
 
 
-def _scope_to_message(
-    target_scope: str, settings: Settings, *, event_id: str, created_at: float
-) -> Message | None:
-    if target_scope.startswith("owner:"):
-        uid = target_scope.split(":", 1)[1]
-        if not settings.onebot_enabled or not settings.owner_qq_id or uid != settings.owner_qq_id:
-            return None
-        return Message(
-            platform="onebot",
-            bot_id=settings.onebot_self_id,
-            event_id=event_id,
-            user_id=settings.owner_qq_id,
-            conversation_id=settings.owner_qq_id,
-            kind="private",
-            text="",
-            addressed=True,
-            created_at=created_at,
-        )
-    if target_scope.startswith("onebot:"):
-        gid = target_scope.split(":", 1)[1]
-        if (
-            not settings.onebot_enabled
-            or gid not in settings.onebot_allowed_groups
-            or settings.group_policies.get(f"onebot:{gid}", "at_only") == "muted"
-        ):
-            return None
-        return Message(
-            platform="onebot",
-            bot_id=settings.onebot_self_id,
-            event_id=event_id,
-            user_id="0",
-            conversation_id=gid,
-            kind="group",
-            text="",
-            addressed=True,
-            created_at=created_at,
-        )
-    return None
-
-
 def allowed_proactive_message(message: Message, settings: Settings) -> bool:
     if message.platform != "onebot":
         return False
