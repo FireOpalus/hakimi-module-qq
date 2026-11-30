@@ -2,7 +2,6 @@
 
 import asyncio
 import inspect
-import ipaddress
 import json
 import logging
 import random
@@ -19,6 +18,7 @@ from websockets.asyncio.client import connect
 
 from ..config import Settings
 from ..http_json import bounded_json
+from ..net_safety import parse_ip_literal
 from ..outbound_actions import ALLOWED_EMOJI_IDS
 from ..security import Rejected
 
@@ -211,16 +211,15 @@ def decode_frame(raw: str | bytes, limit: int) -> dict:
 
 def websocket_source_ip(websocket, settings) -> str:
     """Only an explicitly trusted immediate proxy may supply X-Real-IP."""
-    immediate = websocket.client.host if websocket.client else "unknown"
-    try:
-        immediate = str(ipaddress.ip_address(immediate))
-    except ValueError:
+    immediate_raw = websocket.client.host if websocket.client else "unknown"
+    immediate_ip = parse_ip_literal(immediate_raw)
+    if immediate_ip is None:
         return "unknown"
+    immediate = str(immediate_ip)
     if immediate in settings.onebot_trusted_proxy_ips:
-        try:
-            return str(ipaddress.ip_address(websocket.headers.get("x-real-ip", immediate)))
-        except ValueError:
-            pass
+        claimed_ip = parse_ip_literal(websocket.headers.get("x-real-ip", immediate))
+        if claimed_ip is not None:
+            return str(claimed_ip)
     return immediate
 
 
