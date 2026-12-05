@@ -69,6 +69,7 @@ def onebot_message(payload: dict, settings: Settings) -> Message | None:
         audios=rich.audios,
         video_ids=rich.video_ids,
         short_urls=rich.short_urls,
+        card_urls=rich.card_urls,
         forward_ids=rich.forward_ids,
         created_at=created,
         group_name=clean_text(str(payload.get("group_name", "")))[:100] if kind == "group" else "",
