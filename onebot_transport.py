@@ -37,10 +37,34 @@ ACTIONS |= {
     "group_poke",
     "friend_poke",
     "send_poke",
+    "upload_private_file",
+    "upload_group_file",
 }
 _VALID_RECORD_FILE_RE = re.compile(r"^[A-Za-z0-9_{}=+\-][A-Za-z0-9_.{}=+\-]{0,1023}$")
 _ALLOWED_RECORD_OUT_FORMATS = frozenset({"mp3", "wav", "ogg", "amr", "flac", "m4a"})
+MAX_ONEBOT_DOCUMENT_BYTES = 8 * 1024 * 1024
+_MAX_ONEBOT_DOCUMENT_B64_CHARS = 9 + ((MAX_ONEBOT_DOCUMENT_BYTES + 2) // 3) * 4
+_ONEBOT_DOCUMENT_RPC_MIN_TIMEOUT = 45.0
+_SAFE_DOC_NAME_RE = re.compile(r"^[^/\x00-\x1f\x7f\\<>:\"|?*]{1,120}\Z")
+_SAFE_DOC_FOLDER_RE = re.compile(r"^[^/\x00-\x1f\x7f\\<>:\"|?*]{0,64}\Z")
+_ONEBOT_DOCUMENT_ACTIONS = frozenset({"upload_private_file", "upload_group_file"})
 EventHandler = Callable[[dict], Awaitable[str]]
+
+
+def _valid_onebot_doc_name(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    cleaned = value.strip()
+    if (
+        not cleaned
+        or cleaned != value
+        or cleaned in {".", ".."}
+        or cleaned.startswith(".")
+        or ".." in cleaned
+        or not _SAFE_DOC_NAME_RE.fullmatch(cleaned)
+    ):
+        return False
+    return True
 
 
 class OneBotTransport(Protocol):
@@ -65,6 +89,8 @@ def response_data(value: dict, action: str = "") -> dict | list:
             "group_poke",
             "friend_poke",
             "send_poke",
+            "upload_private_file",
+            "upload_group_file",
         }
         and data is None
     ):
@@ -157,6 +183,54 @@ def validate_action(settings, action, params):
             )
             if not allowed_private:
                 raise Rejected("onebot_action_forbidden")
+    if action in _ONEBOT_DOCUMENT_ACTIONS:
+        if not isinstance(params, dict):
+            raise Rejected("onebot_action_forbidden")
+        file_uri = params.get("file")
+        name = params.get("name")
+        if (
+            not isinstance(file_uri, str)
+            or not file_uri.startswith("base64://")
+            or len(file_uri) <= 9
+            or len(file_uri) > _MAX_ONEBOT_DOCUMENT_B64_CHARS
+            or not _valid_onebot_doc_name(name)
+        ):
+            raise Rejected("onebot_action_forbidden")
+        if action == "upload_group_file":
+            gid = params.get("group_id")
+            gid_str = str(gid)
+            if (
+                isinstance(gid, bool)
+                or not gid_str.isdecimal()
+                or int(gid_str) <= 0
+                or gid_str not in settings.onebot_allowed_groups
+                or settings.group_policies.get("onebot:" + gid_str, "at_only") == "muted"
+            ):
+                raise Rejected("onebot_action_forbidden")
+            folder = params.get("folder")
+            if folder is not None and (
+                not isinstance(folder, str)
+                or ".." in folder
+                or not _SAFE_DOC_FOLDER_RE.fullmatch(folder)
+            ):
+                raise Rejected("onebot_action_forbidden")
+        else:
+            uid = params.get("user_id")
+            uid_str = str(uid)
+            if (
+                isinstance(uid, bool)
+                or not uid_str.isdecimal()
+                or int(uid_str) <= 0
+                or uid_str == settings.onebot_self_id
+                or uid_str in settings.muted_user_ids
+            ):
+                raise Rejected("onebot_action_forbidden")
+            allowed_private = uid_str == settings.owner_qq_id or (
+                settings.onebot_private_mode == "owner_and_allowlist"
+                and uid_str in settings.onebot_allowed_users
+            )
+            if not allowed_private:
+                raise Rejected("onebot_action_forbidden")
 
 
 class HTTPTransport:
@@ -173,13 +247,21 @@ class HTTPTransport:
             if action == "get_record"
             else self.s.max_body_bytes
         )
+        req_kwargs: dict = {
+            "headers": {"Authorization": "Bearer " + self.s.onebot_access_token.get_secret_value()},
+            "json": params,
+        }
+        if action in _ONEBOT_DOCUMENT_ACTIONS:
+            req_kwargs["timeout"] = max(
+                float(getattr(self.s, "ws_rpc_timeout", 15.0)),
+                _ONEBOT_DOCUMENT_RPC_MIN_TIMEOUT,
+            )
         value = await bounded_json(
             self.http,
             "POST",
             self.s.onebot_api_base.rstrip("/") + "/" + action,
             max_bytes=max_bytes,
-            headers={"Authorization": "Bearer " + self.s.onebot_access_token.get_secret_value()},
-            json=params,
+            **req_kwargs,
         )
         return response_data(value, action)
 
@@ -280,8 +362,13 @@ class WebSocketTransport:
         future = asyncio.get_running_loop().create_future()
         peer.pending[echo] = future
         dispatched = False
+        rpc_timeout = (
+            max(float(self.s.ws_rpc_timeout), _ONEBOT_DOCUMENT_RPC_MIN_TIMEOUT)
+            if action in _ONEBOT_DOCUMENT_ACTIONS
+            else self.s.ws_rpc_timeout
+        )
         try:
-            async with asyncio.timeout(self.s.ws_rpc_timeout):
+            async with asyncio.timeout(rpc_timeout):
                 async with peer.send_lock:
                     if peer is not self._peer:
                         raise Rejected("onebot_not_dispatched")
@@ -305,6 +392,8 @@ class WebSocketTransport:
                 "send_private_msg",
                 "send_group_msg",
                 "send_group_forward_msg",
+                "upload_private_file",
+                "upload_group_file",
             }:
                 if isinstance(exc, Rejected) and str(exc) == "onebot_action_unsupported":
                     raise

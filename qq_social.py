@@ -68,6 +68,7 @@ class QQSocialModule(BaseModule):
     preferred_voice_format = "mp3"
     supports_sticker = True
     supports_rich_card = True
+    supports_document = True
     supports_emoji_like = True
     supports_poke = True
     supports_typing = True
@@ -191,6 +192,35 @@ class QQSocialModule(BaseModule):
             data_uri,
             before_send=before_send,
             as_sticker=(kind == "sticker"),
+        )
+        raw_id = receipt.get("message_id") if isinstance(receipt, dict) else receipt
+        if isinstance(raw_id, bool) or raw_id is None:
+            raise Rejected("chat_send_unconfirmed")
+        return confirmed_message_id(str(raw_id))
+
+    async def send_document(
+        self,
+        message: Message,
+        file_bytes: bytes,
+        *,
+        filename: str,
+        mime_type: str = "application/octet-stream",
+        caption: str | None = None,
+        reply_to: str | None = None,
+        before_send=None,
+    ) -> str:
+        _ = (caption, reply_to)
+        if self.inactive_reason is not None:
+            raise Rejected("module_disabled")
+        sender = getattr(self._service, "sender", None) if self._service is not None else None
+        if message.platform != "onebot" or sender is None or not hasattr(sender, "send_document"):
+            raise Rejected("delivery_not_authorized")
+        receipt = await sender.send_document(
+            message,
+            file_bytes,
+            filename=filename,
+            mime_type=mime_type,
+            before_send=before_send,
         )
         raw_id = receipt.get("message_id") if isinstance(receipt, dict) else receipt
         if isinstance(raw_id, bool) or raw_id is None:

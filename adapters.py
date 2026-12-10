@@ -1,12 +1,16 @@
 import asyncio
 import base64
 import binascii
+import io
 import random
 import re
 import time
+import uuid
+import warnings
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime
+from pathlib import PurePosixPath
 
 import httpx
 
@@ -18,7 +22,82 @@ from ..models import Message
 from ..outbound_actions import ALLOWED_EMOJI_IDS
 from ..rich_message_parser import parse_file_ref, parse_message
 from ..security import Rejected, authorize, check_fresh, clean_text, configured_secrets, safe_output
-from .onebot_transport import HTTPTransport, OneBotTransport
+from .onebot_transport import MAX_ONEBOT_DOCUMENT_BYTES, HTTPTransport, OneBotTransport
+
+_MAX_WEBP_PIXELS = 16_000_000
+_ALLOWED_ONEBOT_DOCUMENT_EXTENSIONS = frozenset(
+    {
+        ".pdf",
+        ".md",
+        ".markdown",
+        ".txt",
+        ".log",
+        ".csv",
+        ".tsv",
+        ".json",
+        ".jsonl",
+        ".html",
+        ".htm",
+        ".xml",
+        ".yaml",
+        ".yml",
+        ".xlsx",
+        ".docx",
+        ".pptx",
+        ".zip",
+    }
+)
+_UNSAFE_DOC_FILENAME_CHARS_RE = re.compile(r"[\x00-\x1f\x7f/\\<>:\"|?*]+")
+
+
+def _convert_webp_to_png(raw: bytes, *, max_bytes: int = 5 * 1024 * 1024) -> bytes:
+    """Convert WEBP bytes to PNG for OneBot/NapCat compatibility; raise Rejected on failure."""
+    try:
+        from PIL import Image
+    except ImportError:
+        raise Rejected("invalid_meme_image") from None
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(raw)) as img:
+                if (
+                    img.format != "WEBP"
+                    or img.width < 1
+                    or img.height < 1
+                    or img.width * img.height > _MAX_WEBP_PIXELS
+                ):
+                    raise Rejected("invalid_meme_image")
+                img.seek(0)
+                img.load()
+                mode = "RGBA" if ("A" in img.getbands() or "transparency" in img.info) else "RGB"
+                converted = img.convert(mode)
+                buf = io.BytesIO()
+                converted.save(buf, format="PNG", optimize=True)
+                png_bytes = buf.getvalue()
+    except Rejected:
+        raise
+    except Exception:
+        raise Rejected("invalid_meme_image") from None
+    if not png_bytes or len(png_bytes) > max_bytes:
+        raise Rejected("invalid_meme_image")
+    return png_bytes
+
+
+def _sanitize_onebot_doc_filename(raw_name: str) -> str:
+    base = PurePosixPath(str(raw_name or "").replace("\\", "/")).name.strip()
+    cleaned = _UNSAFE_DOC_FILENAME_CHARS_RE.sub("_", base).strip()
+    if (
+        not cleaned
+        or len(cleaned) > 120
+        or cleaned in {".", ".."}
+        or cleaned.startswith(".")
+        or ".." in cleaned
+    ):
+        raise Rejected("invalid_document_filename")
+    suffix = PurePosixPath(cleaned.lower()).suffix
+    if suffix not in _ALLOWED_ONEBOT_DOCUMENT_EXTENSIONS:
+        raise Rejected("invalid_document_filename")
+    return cleaned
 
 
 def identifier(value, *, numeric: bool = False) -> str:
@@ -406,7 +485,13 @@ class Sender:
         return await self.send(message, text, proactive=True, before_send=before_send)
 
     async def send_meme(
-        self, message: Message, data: str, *, before_send=None, as_sticker: bool = True
+        self,
+        message: Message,
+        data: str,
+        *,
+        before_send=None,
+        as_sticker: bool = True,
+        proactive: bool = False,
     ):
         """Only a local allowlist blob reaches this path; never accept an image URL or file path."""
         if (
@@ -420,20 +505,27 @@ class Sender:
             raw = base64.b64decode(data[9:], validate=True)
         except (ValueError, binascii.Error):
             raise Rejected("invalid_meme_image") from None
-        valid_magic = (
-            raw.startswith(b"\xff\xd8\xff")
-            or raw.startswith(b"\x89PNG\r\n\x1a\n")
-            or raw.startswith((b"GIF87a", b"GIF89a"))
-        )
-        if not raw or len(raw) > 5 * 1024 * 1024 or not valid_magic:
+        if not raw or len(raw) > 5 * 1024 * 1024:
             raise Rejected("invalid_meme_image")
+        is_webp = len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP"
+        if is_webp:
+            png_bytes = _convert_webp_to_png(raw, max_bytes=5 * 1024 * 1024)
+            data = "base64://" + base64.b64encode(png_bytes).decode("ascii")
+        else:
+            valid_magic = (
+                raw.startswith(b"\xff\xd8\xff")
+                or raw.startswith(b"\x89PNG\r\n\x1a\n")
+                or raw.startswith((b"GIF87a", b"GIF89a"))
+            )
+            if not valid_magic:
+                raise Rejected("invalid_meme_image")
         async with self.send_lock:
 
             async def still_valid():
                 return (
                     (before_send is None or await before_send())
-                    and authorize(message, self.s)
-                    and time.time() - message.created_at <= self.s.event_ttl_seconds
+                    and self._authorized(message, proactive=proactive)
+                    and (proactive or time.time() - message.created_at <= self.s.event_ttl_seconds)
                 )
 
             action = "send_group_msg" if message.kind == "group" else "send_private_msg"
@@ -457,6 +549,77 @@ class Sender:
             ):
                 raise Rejected("onebot_send_unconfirmed")
             return receipt
+
+    async def send_document(
+        self,
+        message: Message,
+        file_bytes: bytes,
+        *,
+        filename: str,
+        mime_type: str = "application/octet-stream",
+        proactive: bool = False,
+        before_send=None,
+    ) -> dict:
+        """Upload a bounded document via OneBot `base64://` (never local paths or URLs)."""
+        _ = mime_type
+        if message.platform != "onebot" or not isinstance(file_bytes, (bytes, bytearray)):
+            raise Rejected("document_delivery_forbidden")
+        raw = bytes(file_bytes)
+        if not raw:
+            raise Rejected("invalid_document")
+        if len(raw) > MAX_ONEBOT_DOCUMENT_BYTES:
+            raise Rejected("document_payload_too_large")
+        clean_name = _sanitize_onebot_doc_filename(filename)
+        if not self._authorized(message, proactive=proactive):
+            raise Rejected("delivery_not_authorized")
+        if message.kind == "group":
+            if (
+                message.conversation_id not in self.s.onebot_allowed_groups
+                or self.s.group_policies.get(f"onebot:{message.conversation_id}", "at_only")
+                == "muted"
+            ):
+                raise Rejected("delivery_not_authorized")
+        if not proactive and time.time() - message.created_at > self.s.event_ttl_seconds:
+            raise Rejected("reply_expired")
+
+        file_uri = "base64://" + base64.b64encode(raw).decode("ascii")
+        async with self.send_lock:
+
+            async def still_valid():
+                return (
+                    (before_send is None or await before_send())
+                    and self._authorized(message, proactive=proactive)
+                    and (proactive or time.time() - message.created_at <= self.s.event_ttl_seconds)
+                )
+
+            if message.kind == "group":
+                action = "upload_group_file"
+                params = {
+                    "group_id": int(message.conversation_id),
+                    "file": file_uri,
+                    "name": clean_name,
+                }
+            else:
+                action = "upload_private_file"
+                params = {
+                    "user_id": int(message.conversation_id),
+                    "file": file_uri,
+                    "name": clean_name,
+                }
+            receipt = await self._call_onebot_reply(
+                action,
+                params,
+                before_send=still_valid,
+            )
+            raw_id = None
+            if isinstance(receipt, dict):
+                raw_id = receipt.get("file_id") or receipt.get("message_id")
+            ident = (
+                str(raw_id)
+                if raw_id is not None and not isinstance(raw_id, bool) and str(raw_id).strip()
+                else f"onebot_file_{uuid.uuid4().hex[:12]}"
+            )
+            return {"message_id": ident, "file_id": raw_id, "filename": clean_name}
 
     @staticmethod
     def _is_valid_voice_audio(raw: bytes) -> bool:
